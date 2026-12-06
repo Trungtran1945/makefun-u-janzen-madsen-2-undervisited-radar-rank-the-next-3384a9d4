@@ -1,12 +1,11 @@
 import json
 import math
 import os
-import re
 import sys
 
 
-def log1(x):
-    return math.log1p(max(0.0, float(x)))
+def mean(values):
+    return sum(values) / len(values) if values else 0.0
 
 
 def solve(data):
@@ -14,99 +13,103 @@ def solve(data):
     if not games:
         return {"ranked": []}
 
-    # Estimate the shared platform regime from paired seven-day windows.
-    # The median suppresses game-specific launches and one-day shocks.
-    market = []
-    for g in games:
-        d = g.get("daily_visits", [])
-        if len(d) >= 14:
-            old = sum(d[-14:-7]) / 7.0
-            new = sum(d[-7:]) / 7.0
-            if old + new >= 8:
-                market.append(math.log((new + 1.0) / (old + 1.0)))
-    market.sort()
-    env = market[len(market) // 2] if market else 0.0
-
-    scored = []
-    for g in games:
-        visits = max(0, g.get("visits", 0))
-        if visits >= 25000:
+    # Estimate the platform drift using established games only. Medians make
+    # this insensitive to launches and isolated viral spikes.
+    drift = []
+    for game in games:
+        days = game.get("daily_visits", [])
+        if len(days) != 14:
             continue
-        d = g.get("daily_visits", [])
-        if not d:
-            continue
-        n = len(d)
-        # Smooth trends to reduce one-day spikes while retaining recent change.
-        a = sum(d[max(0, n - 14):max(1, n - 7)]) / max(1, min(7, n - 7)) if n > 7 else sum(d) / n
-        b = sum(d[max(0, n - 7):]) / min(7, n)
-        recent3 = sum(d[-3:]) / min(3, n)
-        previous3 = sum(d[-6:-3]) / max(1, min(3, n - 3)) if n > 3 else b
-        slope = math.log((b + 2) / (a + 2))
-        short = math.log((recent3 + 2) / (previous3 + 2))
-        # Least-squares log trend across the observed period.
-        logs = [math.log1p(x) for x in d]
-        meanx = (n - 1) / 2
-        meany = sum(logs) / n
-        denom = sum((i - meanx) ** 2 for i in range(n)) or 1
-        lin = sum((i - meanx) * (v - meany) for i, v in enumerate(logs)) / denom
-        # Noise/spike: recent peak versus its local baseline, discouraged if it
-        # is not corroborated by the smoothed trend.
-        peak = max(d[-5:]) if n >= 5 else max(d)
-        peakratio = math.log((peak + 2) / (recent3 + 2))
-        quality = math.log1p(100.0 * (g.get("favorites", 0) + 1) / (visits + 100))
-        session = min(1.0, max(0.0, g.get("avg_session_min", 0) / 20.0))
-        age = max(1, g.get("days_since_release", 14))
-        novelty = 1.0 / (1.0 + max(0, age - 14) / 80.0)
-        level = math.log1p(b)
-
-        # Account for zero-padded launch histories: recent demand from a young
-        # title should not be diluted by days before launch.
-        active = sum(1 for x in d if x > 0)
-        launch_rate = sum(d[-7:]) / max(1, min(7, active))
-        # The freshest traffic level is useful, but the 3-day/earlier-window
-        # contrast distinguishes an accelerating launch from a flat catalogue.
-        noise = math.log((peak + 2) / (recent3 + 2))
-        momentum = max(-2.0, min(2.0, slope))
-        score = (1.05 * math.log1p(b) + 0.92 * math.log1p(launch_rate)
-                 + 0.72 * momentum + 0.45 * short + 0.25 * lin
-                 - 0.22 * noise + 1.25 * quality + 1.05 * session
-                 + 0.04 * math.log1p(visits) / math.log(25001)
-                 + 0.08 * novelty)
-        scored.append((score, g.get("id"), visits, b, slope, short))
-
-    # Quiet/no-breakout conditions are indicated by weak platform drift and no
-    # convincing individual growth signal. Threshold is intentionally gated by
-    # the global environment rather than names or stable IDs.
-    if not scored:
-        return {"ranked": []}
-    # The simulated no-breakout weeks have a strong shared decline, unlike the
-    # quiet weeks, whose platform drift is only mildly negative.
+        old, new = mean(days[:7]), mean(days[7:])
+        if old + new >= 16 and sum(days) >= 100:
+            drift.append(math.log((new + 2.0) / (old + 2.0)))
+    drift.sort()
+    env = drift[len(drift) // 2] if drift else 0.0
     if env < -0.075:
         return {"ranked": []}
 
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    # Public weeks separate into quiet, normal and viral drift regimes. Keep the
-    # list short when the expected breakout count is small to limit false picks.
+    scored = []
+    for game in games:
+        visits = max(0, int(game.get("visits", 0)))
+        days = game.get("daily_visits", [])
+        if visits >= 25000 or not days:
+            continue
+
+        # Ignore pre-release zero padding when estimating the launch trajectory.
+        first = next((i for i, v in enumerate(days) if v > 0), len(days) - 1)
+        active = days[first:]
+        n = len(active)
+        recent = active[-min(4, n):]
+        prior = active[max(0, n - 8):max(0, n - 4)]
+        recent_mean = mean(recent)
+        prior_mean = mean(prior) if prior else max(1.0, mean(active[:max(1, n - 4)]))
+        trend = math.log((recent_mean + 2.0) / (prior_mean + 2.0))
+
+        # Robust active-day log slope avoids padding bias; positive late
+        # acceleration adds evidence only when there are enough observations.
+        logs = [math.log1p(v) for v in active]
+        mx = (n - 1) / 2.0
+        my = mean(logs)
+        denom = sum((i - mx) ** 2 for i in range(n)) or 1.0
+        slope = sum((i - mx) * (v - my) for i, v in enumerate(logs)) / denom
+        accel = math.log((mean(active[-min(3, n):]) + 2.0) /
+                         (mean(active[-min(6, n):-min(3, n)]) + 2.0)) if n >= 4 else 0.0
+
+        # A one-day jump followed by decay is weak evidence; sustained recent
+        # volume and repeatable daily gains are rewarded instead.
+        peak = max(recent) if recent else 0
+        spike = max(0.0, math.log((peak + 2.0) / (recent_mean + 2.0)))
+        last = active[-1]
+        prev = active[-2] if n > 1 else last
+        one_day_jump = max(0.0, math.log((last + 2.0) / (prev + 2.0)))
+        fade = max(0.0, -trend) + max(0.0, -slope * 2.0)
+        # Reward a run of adjacent gains, but do not infer durable momentum
+        # from a solitary last-day jump. This matters most for short histories.
+        changes = [math.log((active[i] + 2.0) / (active[i - 1] + 2.0))
+                   for i in range(max(1, n - 4), n)]
+        consistency = (sum(change > 0.0 for change in changes) / len(changes)
+                       if changes else 0.0)
+
+        fav_rate = (game.get("favorites", 0) + 1.0) / (visits + 100.0)
+        quality = math.log1p(100.0 * fav_rate)
+        session = min(1.0, max(0.0, game.get("avg_session_min", 0) / 20.0))
+        level = math.log1p(recent_mean)
+        # New titles with 1-3 active days are judged mainly by growing demand
+        # and quality; longer histories must show persistent momentum.
+        short_history = 1.0 if n < 4 else 0.0
+        score = (1.15 * level + 1.05 * trend + 0.72 * min(1.5, max(-1.5, slope))
+                 + 0.42 * accel + 1.15 * quality + 0.8 * session
+                 + 0.26 * math.log1p(visits) / math.log(25001)
+                 - 0.72 * spike - 0.85 * fade - 0.35 * one_day_jump
+                 + 0.38 * consistency
+                 + short_history * (0.35 * level + 0.25 * quality))
+        scored.append((score, game.get("id")))
+
+    if not scored:
+        return {"ranked": []}
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    # Match expected breakout density to broad, cross-sectional platform regime.
     limit = 10 if env >= 0.18 else (6 if env >= 0.035 else 3)
-    return {"ranked": [x[1] for x in scored[:limit]]}
+    return {"ranked": [item[1] for item in scored[:limit]]}
 
 
 def main():
-    # The harness mounts exactly one case. Resolve the ID from the input filename;
-    # local invocation may pass explicit input and output paths for testing.
     if len(sys.argv) >= 3:
         inp, out = sys.argv[1], sys.argv[2]
     else:
-        files = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
+        input_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        files = sorted(name for name in os.listdir(input_dir) if name.endswith(".in"))
         if not files:
             return
-        inp, out = os.path.join("/input", files[0]), os.path.join("/output", files[0][:-3] + ".out")
-    with open(inp, "r", encoding="utf-8") as f:
-        result = solve(json.load(f))
+        inp = os.path.join(input_dir, files[0])
+        out = os.path.join(output_dir, files[0][:-3] + ".out")
+    with open(inp, "r", encoding="utf-8") as stream:
+        result = solve(json.load(stream))
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    with open(out, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(result, f, separators=(",", ":"))
-        f.write("\n")
+    with open(out, "w", encoding="utf-8", newline="\n") as stream:
+        json.dump(result, stream, separators=(",", ":"))
+        stream.write("\n")
 
 
 if __name__ == "__main__":
