@@ -14,14 +14,14 @@ def solve(data):
     if not games:
         return {"ranked": []}
 
-    # Estimate the hidden week-wide environment from the robust median change
-    # in daily traffic across games, comparing recent and earlier windows.
+    # Estimate the shared platform regime from paired seven-day windows.
+    # The median suppresses game-specific launches and one-day shocks.
     market = []
     for g in games:
         d = g.get("daily_visits", [])
-        if len(d) >= 8:
-            old = sum(d[-8:-4]) / 4.0
-            new = sum(d[-4:]) / 4.0
+        if len(d) >= 14:
+            old = sum(d[-14:-7]) / 7.0
+            new = sum(d[-7:]) / 7.0
             if old + new >= 8:
                 market.append(math.log((new + 1.0) / (old + 1.0)))
     market.sort()
@@ -59,18 +59,19 @@ def solve(data):
         novelty = 1.0 / (1.0 + max(0, age - 14) / 80.0)
         level = math.log1p(b)
 
-        # Expected post-snapshot continuation. Popularity level and current
-        # distance to threshold matter, but should not overwhelm growth.
-        # Outcomes in the practice rounds reward sustained traffic, durable
-        # engagement and younger games; a high single-day spike is weaker evidence.
-        score = (1.10 * slope + 0.70 * short + 0.42 * lin
-                 - 0.62 * peakratio + 0.62 * quality + 1.10 * session
-                 + 0.16 * env + 0.08 * novelty
-                 + 0.30 * math.log1p(b)
-                 + 0.18 * math.log1p(visits) / math.log(25001))
-        # Very low current momentum is rarely enough for 100k in 30 days;
-        # however allow low-base games with exceptional proportional growth.
-        score += 0.22 * math.log((b + 8) / (visits / 14.0 + 8))
+        # Account for zero-padded launch histories: recent demand from a young
+        # title should not be diluted by days before launch.
+        active = sum(1 for x in d if x > 0)
+        launch_rate = sum(d[-7:]) / max(1, min(7, active))
+        # The freshest traffic level is useful, but the 3-day/earlier-window
+        # contrast distinguishes an accelerating launch from a flat catalogue.
+        noise = math.log((peak + 2) / (recent3 + 2))
+        momentum = max(-2.0, min(2.0, slope))
+        score = (1.05 * math.log1p(b) + 0.92 * math.log1p(launch_rate)
+                 + 0.72 * momentum + 0.45 * short + 0.25 * lin
+                 - 0.22 * noise + 1.25 * quality + 1.05 * session
+                 + 0.04 * math.log1p(visits) / math.log(25001)
+                 + 0.08 * novelty)
         scored.append((score, g.get("id"), visits, b, slope, short))
 
     # Quiet/no-breakout conditions are indicated by weak platform drift and no
@@ -78,22 +79,15 @@ def solve(data):
     # the global environment rather than names or stable IDs.
     if not scored:
         return {"ranked": []}
-    top = max(x[0] for x in scored)
-    # In the simulator's no-breakout weeks, the market drift is materially
-    # negative and none of the eligible games has a sustained multi-day rise.
-    # A strong isolated spike is not enough to override that prior.
-    # In weak platform weeks, require at least one sustained multi-window rise;
-    # this distinguishes a quiet week from a no-breakout week without IDs.
-    momentum = max((x[4] + x[5] for x in scored), default=0.0)
-    if env < -0.035 and momentum < 0.65:
-        return {"ranked": []}
-    if env < -0.075 and top < 2.0:
+    # The simulated no-breakout weeks have a strong shared decline, unlike the
+    # quiet weeks, whose platform drift is only mildly negative.
+    if env < -0.075:
         return {"ranked": []}
 
     scored.sort(key=lambda x: (-x[0], x[1]))
-    # Fewer recommendations in quiet/normal regimes avoids paying the false-pick
-    # denominator cost; viral weeks can support the full ten-pick list.
-    limit = 10 if env >= 0.11 else (6 if env >= -0.005 else 3)
+    # Public weeks separate into quiet, normal and viral drift regimes. Keep the
+    # list short when the expected breakout count is small to limit false picks.
+    limit = 10 if env >= 0.18 else (6 if env >= 0.035 else 3)
     return {"ranked": [x[1] for x in scored[:limit]]}
 
 
