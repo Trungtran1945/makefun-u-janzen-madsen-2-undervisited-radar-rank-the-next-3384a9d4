@@ -61,10 +61,13 @@ def solve(data):
 
         # Expected post-snapshot continuation. Popularity level and current
         # distance to threshold matter, but should not overwhelm growth.
-        score = (1.65 * slope + 1.05 * short + 0.72 * lin
-                 - 0.48 * peakratio + 0.18 * quality + 0.12 * session
-                 + 0.20 * env + 0.10 * novelty
-                 + 0.24 * math.log1p(visits) / math.log(25001))
+        # Outcomes in the practice rounds reward sustained traffic, durable
+        # engagement and younger games; a high single-day spike is weaker evidence.
+        score = (1.10 * slope + 0.70 * short + 0.42 * lin
+                 - 0.62 * peakratio + 0.62 * quality + 1.10 * session
+                 + 0.16 * env + 0.08 * novelty
+                 + 0.30 * math.log1p(b)
+                 + 0.18 * math.log1p(visits) / math.log(25001))
         # Very low current momentum is rarely enough for 100k in 30 days;
         # however allow low-base games with exceptional proportional growth.
         score += 0.22 * math.log((b + 8) / (visits / 14.0 + 8))
@@ -79,13 +82,19 @@ def solve(data):
     # In the simulator's no-breakout weeks, the market drift is materially
     # negative and none of the eligible games has a sustained multi-day rise.
     # A strong isolated spike is not enough to override that prior.
-    if env < -0.055 and top < 1.55:
+    # In weak platform weeks, require at least one sustained multi-window rise;
+    # this distinguishes a quiet week from a no-breakout week without IDs.
+    momentum = max((x[4] + x[5] for x in scored), default=0.0)
+    if env < -0.035 and momentum < 0.65:
         return {"ranked": []}
     if env < -0.075 and top < 2.0:
         return {"ranked": []}
 
     scored.sort(key=lambda x: (-x[0], x[1]))
-    return {"ranked": [x[1] for x in scored[:10]]}
+    # Fewer recommendations in quiet/normal regimes avoids paying the false-pick
+    # denominator cost; viral weeks can support the full ten-pick list.
+    limit = 10 if env >= 0.11 else (6 if env >= -0.005 else 3)
+    return {"ranked": [x[1] for x in scored[:limit]]}
 
 
 def main():
