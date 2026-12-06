@@ -35,54 +35,41 @@ def solve(data):
         if visits >= 25000 or not days:
             continue
 
-        # Ignore pre-release zero padding when estimating the launch trajectory.
-        first = next((i for i, v in enumerate(days) if v > 0), len(days) - 1)
+        # Build compact features from active days so pre-release zero padding
+        # does not masquerade as a launch decline.
+        first = next((i for i, value in enumerate(days) if value), len(days) - 1)
         active = days[first:]
         n = len(active)
-        recent = active[-min(4, n):]
-        prior = active[max(0, n - 8):max(0, n - 4)]
-        recent_mean = mean(recent)
-        prior_mean = mean(prior) if prior else max(1.0, mean(active[:max(1, n - 4)]))
-        trend = math.log((recent_mean + 2.0) / (prior_mean + 2.0))
-
-        # Robust active-day log slope avoids padding bias; positive late
-        # acceleration adds evidence only when there are enough observations.
-        logs = [math.log1p(v) for v in active]
+        recent = mean(active[-3:])
+        old = mean(active[-6:-3]) if n > 3 else mean(active[:1])
+        mid = mean(active[-7:-3])
+        base = mean(active[:-4]) if n > 4 else mean(active)
+        logs = [math.log1p(value) for value in active]
         mx = (n - 1) / 2.0
         my = mean(logs)
-        denom = sum((i - mx) ** 2 for i in range(n)) or 1.0
-        slope = sum((i - mx) * (v - my) for i, v in enumerate(logs)) / denom
-        accel = math.log((mean(active[-min(3, n):]) + 2.0) /
-                         (mean(active[-min(6, n):-min(3, n)]) + 2.0)) if n >= 4 else 0.0
-
-        # A one-day jump followed by decay is weak evidence; sustained recent
-        # volume and repeatable daily gains are rewarded instead.
-        peak = max(recent) if recent else 0
-        spike = max(0.0, math.log((peak + 2.0) / (recent_mean + 2.0)))
-        last = active[-1]
-        prev = active[-2] if n > 1 else last
-        one_day_jump = max(0.0, math.log((last + 2.0) / (prev + 2.0)))
-        fade = max(0.0, -trend) + max(0.0, -slope * 2.0)
-        # Reward a run of adjacent gains, but do not infer durable momentum
-        # from a solitary last-day jump. This matters most for short histories.
-        changes = [math.log((active[i] + 2.0) / (active[i - 1] + 2.0))
-                   for i in range(max(1, n - 4), n)]
-        consistency = (sum(change > 0.0 for change in changes) / len(changes)
-                       if changes else 0.0)
-
-        fav_rate = (game.get("favorites", 0) + 1.0) / (visits + 100.0)
-        quality = math.log1p(100.0 * fav_rate)
-        session = min(1.0, max(0.0, game.get("avg_session_min", 0) / 20.0))
-        level = math.log1p(recent_mean)
-        # New titles with 1-3 active days are judged mainly by growing demand
-        # and quality; longer histories must show persistent momentum.
-        short_history = 1.0 if n < 4 else 0.0
-        score = (1.15 * level + 1.05 * trend + 0.72 * min(1.5, max(-1.5, slope))
-                 + 0.42 * accel + 1.15 * quality + 0.8 * session
-                 + 0.26 * math.log1p(visits) / math.log(25001)
-                 - 0.72 * spike - 0.85 * fade - 0.35 * one_day_jump
-                 + 0.38 * consistency
-                 + short_history * (0.35 * level + 0.25 * quality))
+        slope = sum((i - mx) * (value - my) for i, value in enumerate(logs)) / (sum((i - mx) ** 2 for i in range(n)) or 1.0)
+        features = [
+            math.log1p(recent), math.log((recent + 2) / (old + 2)), slope,
+            math.log((recent + 2) / (mid + 2)), math.log1p(visits),
+            math.log1p(100 * (game.get("favorites", 0) + 1) / (visits + 100)),
+            game.get("avg_session_min", 0) / 20.0, min(n, 7) / 7.0,
+            max(0.0, math.log((max(active[-4:]) + 2) / (recent + 2))),
+            max(0.0, -math.log((recent + 2) / (base + 2))),
+            math.log1p(active[-1]) - math.log1p(mean(active[-4:-1])),
+            min(game.get("days_since_release", 14), 60) / 60.0,
+        ]
+        means = [4.7502428194, 0.0466944772, 0.0159856382, 0.5294039057,
+                 8.0602905878, 1.6824952471, 0.6949354839, 0.9139170507,
+                 0.2365181382, 0.1587912427, 0.1228179412, 0.5780501792]
+        scales = [1.5601697389, 0.6005406998, 0.1001753811, 1.6387309048,
+                  1.3149902099, 0.4633082141, 0.3874067854, 0.2158678819,
+                  0.2317345922, 0.2760890963, 0.9991589480, 0.3771631167]
+        weights = [0.5995708336, -0.0865567965, 0.6955453947, -0.1223806401,
+                   0.2226498694, 0.3897196757, 0.0871690537, 0.1740068123,
+                   -0.4704201887, -0.2590950963, 0.337029136978, -0.2141384639]
+        score = -3.9382412424 + sum(weight * (value - center) / scale
+                                    for value, center, scale, weight
+                                    in zip(features, means, scales, weights))
         scored.append((score, game.get("id")))
 
     if not scored:
